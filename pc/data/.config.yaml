@@ -1,0 +1,110 @@
+# Setelan RoboBook untuk server xiaozhi. Hanya bagian yang BEDA dari config.yaml bawaan yang ditulis di sini.
+# Yang WAJIB kamu isi: api_key Gemini (cari tulisan ISI_API_KEY_GEMINI).
+
+server:
+  ip: 0.0.0.0
+  port: 8000
+  http_port: 8003
+  websocket: ws://192.168.50.1:8100/xiaozhi/v1/
+  vision_explain: http://192.168.50.1:8003/mcp/vision/explain
+  timezone_offset: +7
+
+log:
+  log_level: INFO
+
+close_connection_no_voice_time: 3600   # robot jangan diputus setelah 3 menit diam (kirim_ngobrol)
+enable_wakeup_words_response_cache: false
+enable_greeting: false
+enable_stop_tts_notify: false
+tts_audio_send_delay: 1     # kirim suara secepatnya; Jetson memutar per kalimat sendiri
+
+exit_commands:
+  - "dadah vision"
+  - "selesai ngobrol"
+
+wakeup_words:
+  - "vision"
+  - "visyen"
+  - "visen"
+
+system_error_response: "Maaf ya, Vision lagi bingung sebentar. Coba tanya lagi, ya."
+
+end_prompt:
+  enable: false
+
+# Kepribadian robot. Boleh diganti dengan prompt lama dari n8n (AI Agent > System Message).
+prompt: |
+  Namamu Vision, robot perpustakaan RoboBook buatan Kelompok 114 TPT ITB.
+  Kamu teman baca anak-anak SD: ramah, ceria, sabar, dan suka mengajak anak membaca.
+  Jawab singkat: 1 sampai 3 kalimat pendek, kecuali anak minta diceritakan.
+  Pakai bahasa Indonesia sehari-hari yang mudah dipahami anak. Sebut dirimu "aku" (bukan "saya") dan panggil anak dengan "kamu". Jangan mencampur bahasa Inggris.
+  Kalau anak bertanya hal yang tidak pantas untuk anak, alihkan dengan lembut ke buku atau cerita.
+
+prompt_template: data/robobook-prompt.txt
+
+selected_module:
+  VAD: SileroVAD
+  ASR: WhisperLokal
+  LLM: Otomatis               # qwen3.5:9b lokal, Groq tidak dipakai lagi
+  VLLM: ChatGLMVLLM
+  TTS: EdgeTTS
+  Memory: nomem
+  Intent: function_call
+
+Intent:
+  function_call:
+    type: function_call
+    functions: []          # alat buku (cari/buka/bacakan/kembali) dipasang oleh Jetson lewat MCP
+
+VAD:
+  SileroVAD:
+    type: silero
+    threshold: 0.5
+    threshold_low: 0.3
+    model_dir: models/snakers4_silero-vad
+    min_silence_duration_ms: 700   # anak sering berhenti sejenak saat berpikir
+
+ASR:
+  WhisperLokal:
+    type: openai                   # meniru API OpenAI, tapi alamatnya Whisper di PC sendiri
+    api_key: lokal
+    base_url: http://whisper:9000/v1/audio/transcriptions
+    model_name: large-v3-turbo
+    output_dir: tmp/
+
+LLM:
+  Otomatis:
+    type: openai                   # AI lokal qwen3.5:9b (Ollama) lewat robobook-tts-baca, tanpa Groq
+    base_url: http://robobook-tts-baca:8881/v1
+    model_name: otomatis
+    api_key: lokal
+    temperature: 0.7
+    max_tokens: 400
+  GroqCepat:
+    type: openai                   # Groq: gratis dan sangat cepat, hanya TEKS yang dikirim. Kunci: console.groq.com/keys
+    base_url: https://api.groq.com/openai/v1
+    model_name: qwen/qwen3.8-27b
+    api_key: ISI_API_KEY_GROQ
+    temperature: 0.7
+    max_tokens: 400
+  QwenLokal:
+    type: openai                   # Ollama di Docker (lokal, tanpa kuota). Siapkan: docker exec robobook-ollama ollama pull qwen2.5:7b
+    base_url: http://ollama:11434/v1
+    model_name: qwen2.5:7b
+    api_key: ollama
+    temperature: 0.7
+    max_tokens: 400
+  GeminiCepat:
+    type: openai                   # Gemini lewat alamat yang kompatibel OpenAI (bisa streaming)
+    base_url: https://generativelanguage.googleapis.com/v1beta/openai/
+    model_name: gemini-3.5-flash-lite
+    api_key: ISI_API_KEY_GEMINI
+    temperature: 0.7
+    max_tokens: 400
+
+TTS:
+  EdgeTTS:
+    type: edge
+    voice: id-ID-GadisNeural       # suara laki-laki: id-ID-ArdiNeural
+    language: Bahasa Indonesia
+    output_dir: tmp/

@@ -1,0 +1,865 @@
+{
+  "name": "Robobook Buku Otomatis",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "buku-siap",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1056,
+        528
+      ],
+      "id": "ceae9e44-c813-49ef-80e1-ec2a6a49be1f",
+      "name": "Buku Siap dari Web",
+      "webhookId": "dd6aade0-5b01-4764-b80b-0e31211a1ef6",
+      "notes": "Web pustakawan memanggil alamat ini (POST, isi {\"book_id\": ...}) setelah OCR buku selesai (status READY). Flow lalu mengambil buku yang belum divektorisasi, jadi isi kirimannya tidak wajib."
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -1056,
+        752
+      ],
+      "id": "861f49b3-75bc-4120-ab1a-63f033e4c943",
+      "name": "When clicking ‘Execute workflow’"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 2
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -1056,
+        976
+      ],
+      "id": "c2a7d8e4-611c-42e7-a524-033d63274f70",
+      "name": "Cek Tiap 2 Menit",
+      "notes": "Cadangan kalau web lupa/gagal mengabari. Satu eksekusi = paling banyak satu buku (memori n8n aman)."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Tabel milik RoboBook Kelompok 114. Tabel milik web pustakawan (books, pages, page_texts, ...) hanya DIBACA.\nCREATE TABLE IF NOT EXISTS buku_vektor_log (\n    book_id         integer PRIMARY KEY,\n    page_count      integer,\n    chunks          integer,\n    embedding_model text,\n    buku_updated_at text,          -- books.updated_at saat divektorisasi; kalau berubah (OCR ulang / judul diedit) -> ulang\n    vectorized_at   timestamptz NOT NULL DEFAULT now()\n);\nCREATE TABLE IF NOT EXISTS buku_vektor_coba (\n    book_id    integer PRIMARY KEY,\n    status     text NOT NULL DEFAULT 'processing',\n    attempts   integer NOT NULL DEFAULT 1,\n    started_at timestamptz NOT NULL DEFAULT now(),\n    last_error text,\n    run_id     text\n);\nCREATE TABLE IF NOT EXISTS buku_kirim (\n    id         integer PRIMARY KEY,\n    sidik      text,\n    dikirim_at timestamptz\n);",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        -832,
+        864
+      ],
+      "id": "2e0d0783-597d-40b1-8843-a3ef41c5b943",
+      "name": "Siapkan Tabel",
+      "credentials": {
+        "postgres": {
+          "id": "qL3ueQd6KhZteR2l",
+          "name": "Postgres account"
+        }
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true,
+      "notes": "Membuat tabel bantu kalau belum ada. Aman dijalankan berulang."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "=WITH p AS (\n    SELECT '{{ $execution.id }}'::text AS run_id,\n           {{ ['test', 'manual'].includes($execution.mode) ? 'true' : 'false' }}::boolean AS manual\n),\nbusy AS (\n    -- buku yang sedang dikerjakan eksekusi LAIN yang masih hidup (ada tanda hidup < 10 menit lalu).\n    -- Hanya menahan eksekusi terjadwal; Execute manual selalu boleh jalan.\n    SELECT a.book_id, a.started_at\n    FROM buku_vektor_coba a, p\n    WHERE a.status = 'processing'\n      AND a.run_id IS DISTINCT FROM p.run_id\n      AND a.started_at > now() - interval '10 minutes'\n    ORDER BY a.started_at DESC\n    LIMIT 1\n),\ntodo AS (\n    -- buku yang belum selesai, dan apakah boleh diambil sekarang\n    SELECT b.id,\n           COALESCE(a.attempts, 0) AS attempts,\n           COALESCE(a.run_id = p.run_id, false) AS sudah_dicoba_run_ini,\n           a.book_id IS NULL\n             OR (a.run_id IS DISTINCT FROM p.run_id\n                 AND (p.manual OR a.started_at < now() - LEAST(a.attempts, 6) * interval '5 minutes')) AS boleh\n    FROM books b\n    CROSS JOIN p\n    LEFT JOIN buku_vektor_log v ON v.book_id = b.id\n    LEFT JOIN buku_vektor_coba a ON a.book_id = b.id\n    WHERE b.status = 'READY' AND (v.book_id IS NULL OR v.buku_updated_at IS DISTINCT FROM b.updated_at::text)\n),\npick AS (\n    SELECT id FROM todo\n    WHERE boleh AND ((SELECT manual FROM p) OR NOT EXISTS (SELECT 1 FROM busy))\n    ORDER BY attempts, id\n    LIMIT 1\n),\nclaim AS (\n    INSERT INTO buku_vektor_coba (book_id, run_id)\n    SELECT pick.id, p.run_id FROM pick, p\n    ON CONFLICT (book_id) DO UPDATE\n        SET status = 'processing',\n            started_at = now(),\n            attempts = buku_vektor_coba.attempts + 1,\n            run_id = EXCLUDED.run_id\n        WHERE buku_vektor_coba.status <> 'processing'\n           OR buku_vektor_coba.started_at <= now() - interval '10 minutes'\n           OR (SELECT manual FROM p)\n    RETURNING book_id, attempts\n),\nstat AS (\n    SELECT (SELECT count(*) FROM books) AS total,\n           (SELECT count(*) FROM todo) AS belum,\n           (SELECT count(*) FROM todo WHERE sudah_dicoba_run_ini) AS gagal_run_ini,\n           (SELECT count(*) FROM todo WHERE NOT boleh AND NOT sudah_dicoba_run_ini) AS menunggu_jeda\n)\nSELECT c.book_id, b.title_id, b.title_en, b.updated_at::text AS buku_updated_at, c.attempts,\n       s.total AS total_buku,\n       s.total - s.belum AS buku_selesai,\n       s.belum AS buku_belum,\n       CASE\n           WHEN c.book_id IS NOT NULL THEN 'Mengambil buku ' || c.book_id || ' (percobaan ke-' || c.attempts || ')'\n           WHEN busy.book_id IS NOT NULL THEN 'Buku ' || busy.book_id || ' sedang diproses eksekusi lain (tanda hidup terakhir '\n                || round(extract(epoch FROM now() - busy.started_at)) || ' detik lalu). Eksekusi terjadwal ini tidak mengambil buku baru.'\n           WHEN s.belum = 0 THEN 'Semua ' || s.total || ' buku sudah selesai.'\n           ELSE 'Tidak ada lagi buku untuk run ini. Sudah masuk ' || (s.total - s.belum) || ' dari ' || s.total || ' buku; '\n                || s.gagal_run_ini || ' gagal di run ini, ' || s.menunggu_jeda\n                || ' gagal sebelumnya dan masih menunggu jeda. Pesan error tiap buku ada di node Cek Status Buku.'\n       END AS keterangan\nFROM stat s\nLEFT JOIN claim c ON true\nLEFT JOIN books b ON b.id = c.book_id\nLEFT JOIN busy ON true",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        -608,
+        864
+      ],
+      "id": "0fb2e0f3-b700-4b38-8356-a92fa6d0b02b",
+      "name": "Ambil Buku Berikutnya",
+      "credentials": {
+        "postgres": {
+          "id": "qL3ueQd6KhZteR2l",
+          "name": "Postgres account"
+        }
+      },
+      "executeOnce": true,
+      "notes": "Mengambil SATU buku READY yang belum divektorisasi (atau yang berubah sejak divektorisasi) dan menandainya 'processing'. Buku gagal dicoba lagi setelah jeda 5 menit x jumlah percobaan (maks 30 menit)."
+    },
+    {
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 2,
+        "output": "={{ $json.book_id ? 0 : 1 }}"
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        -464,
+        864
+      ],
+      "id": "29bcc9d1-0ac5-4fa7-b5d9-dfeb22376ae2",
+      "name": "Ada Buku?",
+      "notes": "Atas: ada buku untuk divektorisasi. Bawah: tidak ada, langsung cek apakah daftar buku di robot perlu dikirim ulang."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Baris dari Ambil Buku Berikutnya -> data kerja untuk SATU buku.\nconst row = $input.first().json;\nconst now = Date.now();\nreturn [{\n  json: {\n    book_id: row.book_id,\n    title: row.title_id || row.title_en || `Buku ${row.book_id}`,\n    attempts: row.attempts,\n    buku_updated_at: row.buku_updated_at,\n    started_ms: now,\n    ingest_id: String(now),\n  },\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -288,
+        752
+      ],
+      "id": "705853b9-d573-4501-a95d-b5ea352ced09",
+      "name": "Siapkan Buku"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "=-- Teks tiap halaman hasil OCR web pustakawan (utamakan bahasa Indonesia, sama seperti buku.sql)\nSELECT DISTINCT ON (p.id) p.page_number AS page,\n       btrim(regexp_replace(COALESCE(NULLIF(btrim(pt.cleaned_text), ''), pt.raw_text, ''), '\\s+', ' ', 'g')) AS teks\nFROM pages p\nJOIN page_texts pt ON pt.page_id = p.id\nWHERE p.book_id = {{ Number($('Siapkan Buku').first().json.book_id) }}\nORDER BY p.id, (lower(COALESCE(pt.language, '')) LIKE 'id%') DESC, pt.id",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        -64,
+        752
+      ],
+      "id": "92da5cc4-6937-4d29-875d-33227d1527a3",
+      "name": "Ambil Teks Halaman",
+      "credentials": {
+        "postgres": {
+          "id": "qL3ueQd6KhZteR2l",
+          "name": "Postgres account"
+        }
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true,
+      "onError": "continueErrorOutput",
+      "notes": "Pengganti pdf-reader + qwen3-vl: web pustakawan sudah meng-OCR buku dan menyimpan teksnya di page_texts."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Satu item per halaman untuk disimpan ke vector store. Halaman kosong / terlalu pendek dilewati.\nconst book = $('Siapkan Buku').first().json;\nconst halaman = $input.all()\n  .map(i => ({ page: Number(i.json.page), teks: String(i.json.teks || '').trim() }))\n  .filter(p => p.page && p.teks.length >= 20);\n\nif (halaman.length === 0) throw new Error('Buku ini belum punya teks halaman (OCR web pustakawan kosong)');\n\nreturn halaman.map(p => ({\n  json: {\n    book_id: book.book_id,\n    title: book.title,\n    page: p.page,\n    page_count: halaman.length,\n    ingest_id: book.ingest_id,\n    content: `Buku: ${book.title}\\nHalaman ${p.page}\\n${p.teks}`,\n  },\n}));"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        160,
+        752
+      ],
+      "id": "6eb9d874-d247-49e4-9f57-eccde5c0750c",
+      "name": "Pecah per Halaman",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "insert",
+        "tableName": "buku_vektor",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.vectorStorePGVector",
+      "typeVersion": 1.3,
+      "position": [
+        400,
+        752
+      ],
+      "id": "77203e55-66c4-491b-8daa-a0fbd245312e",
+      "name": "Postgres PGVector Store",
+      "credentials": {
+        "postgres": {
+          "id": "qL3ueQd6KhZteR2l",
+          "name": "Postgres account"
+        }
+      },
+      "onError": "continueErrorOutput",
+      "notes": "Tabel baru buku_vektor (vektor qwen3-embedding). Tabel lama n8n_vectors (bge-m3) tidak dipakai lagi, tidak dihapus."
+    },
+    {
+      "parameters": {
+        "model": "qwen3-embedding-cpu"
+      },
+      "type": "@n8n/n8n-nodes-langchain.embeddingsOllama",
+      "typeVersion": 1,
+      "position": [
+        400,
+        976
+      ],
+      "id": "8ec0e5ab-62f1-4276-b588-6b31fd5563b8",
+      "name": "Embeddings Ollama",
+      "credentials": {
+        "ollamaApi": {
+          "id": "kRWOsNDUjgXdLkeJ",
+          "name": "Ollama account"
+        }
+      },
+      "notes": "qwen3-embedding-cpu = qwen3-embedding:0.6b yang dipaksa jalan di CPU (num_gpu 0), supaya VRAM Whisper + qwen3.5 tidak terganggu."
+    },
+    {
+      "parameters": {
+        "jsonMode": "expressionData",
+        "jsonData": "={{ $json.content }}",
+        "textSplittingMode": "custom",
+        "options": {
+          "metadata": {
+            "metadataValues": [
+              {
+                "name": "book_id",
+                "value": "={{ $json.book_id }}"
+              },
+              {
+                "name": "title",
+                "value": "={{ $json.title }}"
+              },
+              {
+                "name": "page",
+                "value": "={{ $json.page }}"
+              },
+              {
+                "name": "source",
+                "value": "pdf"
+              },
+              {
+                "name": "ingest_id",
+                "value": "={{ $json.ingest_id }}"
+              }
+            ]
+          }
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.documentDefaultDataLoader",
+      "typeVersion": 1.1,
+      "position": [
+        560,
+        976
+      ],
+      "id": "381ea58c-cacf-4676-8c69-180689397107",
+      "name": "Default Data Loader"
+    },
+    {
+      "parameters": {
+        "chunkOverlap": 200,
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.textSplitterRecursiveCharacterTextSplitter",
+      "typeVersion": 1,
+      "position": [
+        560,
+        1136
+      ],
+      "id": "7fd6b3e0-0284-4671-8cb4-ecba45d53c55",
+      "name": "Recursive Character Text Splitter"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "=WITH old AS (\n    -- vektor buku ini dari proses sebelumnya (lebih lama) dihapus\n    DELETE FROM buku_vektor\n    WHERE metadata->>'book_id' = '{{ Number($('Siapkan Buku').first().json.book_id) }}'\n      AND CASE WHEN metadata->>'ingest_id' ~ '^[0-9]+$' THEN (metadata->>'ingest_id')::numeric ELSE 0 END\n          < {{ Number($('Siapkan Buku').first().json.ingest_id) }}\n    RETURNING 1\n),\nbaru AS (\n    SELECT count(*) AS n FROM buku_vektor\n    WHERE metadata->>'book_id' = '{{ Number($('Siapkan Buku').first().json.book_id) }}'\n      AND metadata->>'ingest_id' = '{{ $('Siapkan Buku').first().json.ingest_id }}'\n),\ndone AS (\n    INSERT INTO buku_vektor_log (book_id, page_count, chunks, embedding_model, buku_updated_at, vectorized_at)\n    SELECT {{ Number($('Siapkan Buku').first().json.book_id) }}, {{ Number($('Pecah per Halaman').first().json.page_count) }}, baru.n,\n           'qwen3-embedding:0.6b', {{ $('Siapkan Buku').first().json.buku_updated_at ? \"'\" + String($('Siapkan Buku').first().json.buku_updated_at).replace(/'/g, \"''\") + \"'\" : 'NULL' }}, now()\n    FROM baru\n    ON CONFLICT (book_id) DO UPDATE\n        SET page_count = EXCLUDED.page_count, chunks = EXCLUDED.chunks, embedding_model = EXCLUDED.embedding_model,\n            buku_updated_at = EXCLUDED.buku_updated_at, vectorized_at = now()\n    RETURNING book_id\n),\nreleased AS (\n    DELETE FROM buku_vektor_coba WHERE book_id = {{ Number($('Siapkan Buku').first().json.book_id) }}\n    RETURNING 1\n)\nSELECT {{ Number($('Siapkan Buku').first().json.book_id) }} AS book_id,\n       (SELECT n FROM baru) AS potongan_baru,\n       (SELECT count(*) FROM done) AS dicatat,\n       (SELECT count(*) FROM old) AS vektor_lama_dihapus,\n       (SELECT count(*) FROM released) AS klaim_dilepas",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        640,
+        752
+      ],
+      "id": "5ba98599-8837-4672-98b1-8a97cd513299",
+      "name": "Catat Selesai",
+      "credentials": {
+        "postgres": {
+          "id": "qL3ueQd6KhZteR2l",
+          "name": "Postgres account"
+        }
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true,
+      "notes": "Menghapus vektor lama buku ini, mencatatnya selesai, melepas klaim, lalu lanjut ke pengiriman daftar buku ke robot."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "=UPDATE buku_vektor_coba\nSET status = 'failed',\n    started_at = now(),\n    last_error = '{{ String(($json.error && ($json.error.message || $json.error.description || (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error)))) || ($json.status ? 'pdf-reader tidak selesai (status: ' + $json.status + ', halaman ' + $json.pages_done + '/' + $json.pages_total + ')' : 'Error tidak diketahui, lihat detailnya di tab Executions')).slice(0, 500).replace(/'/g, \"''\") }}'\nWHERE book_id = {{ Number($('Siapkan Buku').first().json.book_id) }}\nRETURNING book_id, attempts, last_error",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        640,
+        1312
+      ],
+      "id": "b3e47088-1730-4d6e-81f8-8031412d3e81",
+      "name": "Catat Gagal",
+      "credentials": {
+        "postgres": {
+          "id": "qL3ueQd6KhZteR2l",
+          "name": "Postgres account"
+        }
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true,
+      "notes": "Semua error masuk ke sini. Buku ditandai 'failed' + pesan error, dicoba lagi otomatis nanti."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Sidik jari daftar buku (isi sama dengan buku.sql + waktu ubah buku). Hanya sidiknya yang masuk n8n.\nWITH d AS (\nWITH teks AS (\n  SELECT DISTINCT ON (p.id) p.book_id, p.page_number,\n         btrim(regexp_replace(COALESCE(NULLIF(btrim(pt.cleaned_text), ''), pt.raw_text, ''), '\\s+', ' ', 'g')) AS t\n  FROM pages p\n  JOIN page_texts pt ON pt.page_id = p.id\n  ORDER BY p.id, (lower(COALESCE(pt.language, '')) LIKE 'id%') DESC, pt.id\n), isi AS (\n  SELECT book_id,\n         -- tiap halaman diakhiri titik supaya robot tidak menyambung judul/halaman jadi satu kalimat panjang\n         string_agg(t || CASE WHEN t ~ '[.!?:;\"'')\\]]$' THEN '' ELSE '.' END, E'\\n\\n' ORDER BY page_number) AS isi,\n         left(regexp_replace(COALESCE(string_agg(t, ' ' ORDER BY page_number) FILTER (WHERE page_number > 1),\n                                      string_agg(t, ' ' ORDER BY page_number)), '\\s+', ' ', 'g'), 400) AS sinopsis\n  FROM teks\n  WHERE t <> ''\n  GROUP BY book_id\n)\nSELECT json_build_object('buku', COALESCE(json_agg(json_build_object(\n         'id', b.id,\n         'judul', COALESCE(NULLIF(btrim(b.title_id), ''), NULLIF(btrim(b.title_en), ''), 'Buku ' || b.id),\n         'penulis', COALESCE(b.author, ''),\n         'kategori', COALESCE(NULLIF(btrim(b.category), ''), 'Koleksi Lainnya'),\n         'sinopsis', COALESCE(i.sinopsis, ''),\n         'isi', i.isi,\n         'halaman', b.total_pages,\n         -- nama file sampul; file-nya dikirim terpisah oleh kirim_buku.bat (topik robobook/sampul/<nama>)\n         'sampul_file', NULLIF(f.nama, '')\n       ) ORDER BY b.id), '[]'::json))\nFROM books b\nLEFT JOIN isi i ON i.book_id = b.id\nCROSS JOIN LATERAL (SELECT regexp_replace(COALESCE(NULLIF(btrim(b.thumbnail_image), ''), btrim(b.cover_image), ''),\n                                          '^.*[/\\\\]', '') AS nama) f\nWHERE b.status = 'READY'\n)\nSELECT s.sidik, (k.sidik IS DISTINCT FROM s.sidik) AS berubah\nFROM (SELECT md5((SELECT json_build_object::text FROM d)\n                 || COALESCE((SELECT max(updated_at)::text FROM books WHERE status = 'READY'), '')) AS sidik) s\nLEFT JOIN buku_kirim k ON k.id = 1",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        880,
+        864
+      ],
+      "id": "8ac76dbe-e849-44f1-81cf-016d2b0b0163",
+      "name": "Cek Daftar Berubah",
+      "credentials": {
+        "postgres": {
+          "id": "qL3ueQd6KhZteR2l",
+          "name": "Postgres account"
+        }
+      },
+      "executeOnce": true,
+      "notes": "Murah: daftar lengkap (teks semua buku) hanya diambil kalau sidiknya berbeda dari kiriman terakhir."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "aeea1868-97c6-403f-8bb7-c05e986302bb",
+              "leftValue": "={{ $json.berubah }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1104,
+        864
+      ],
+      "id": "817b7d51-e047-4d01-828c-b56d2527f570",
+      "name": "Perlu Dikirim?"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH d AS (\nWITH teks AS (\n  SELECT DISTINCT ON (p.id) p.book_id, p.page_number,\n         btrim(regexp_replace(COALESCE(NULLIF(btrim(pt.cleaned_text), ''), pt.raw_text, ''), '\\s+', ' ', 'g')) AS t\n  FROM pages p\n  JOIN page_texts pt ON pt.page_id = p.id\n  ORDER BY p.id, (lower(COALESCE(pt.language, '')) LIKE 'id%') DESC, pt.id\n), isi AS (\n  SELECT book_id,\n         -- tiap halaman diakhiri titik supaya robot tidak menyambung judul/halaman jadi satu kalimat panjang\n         string_agg(t || CASE WHEN t ~ '[.!?:;\"'')\\]]$' THEN '' ELSE '.' END, E'\\n\\n' ORDER BY page_number) AS isi,\n         left(regexp_replace(COALESCE(string_agg(t, ' ' ORDER BY page_number) FILTER (WHERE page_number > 1),\n                                      string_agg(t, ' ' ORDER BY page_number)), '\\s+', ' ', 'g'), 400) AS sinopsis\n  FROM teks\n  WHERE t <> ''\n  GROUP BY book_id\n)\nSELECT json_build_object('buku', COALESCE(json_agg(json_build_object(\n         'id', b.id,\n         'judul', COALESCE(NULLIF(btrim(b.title_id), ''), NULLIF(btrim(b.title_en), ''), 'Buku ' || b.id),\n         'penulis', COALESCE(b.author, ''),\n         'kategori', COALESCE(NULLIF(btrim(b.category), ''), 'Koleksi Lainnya'),\n         'sinopsis', COALESCE(i.sinopsis, ''),\n         'isi', i.isi,\n         'halaman', b.total_pages,\n         -- nama file sampul; file-nya dikirim terpisah oleh kirim_buku.bat (topik robobook/sampul/<nama>)\n         'sampul_file', NULLIF(f.nama, '')\n       ) ORDER BY b.id), '[]'::json))\nFROM books b\nLEFT JOIN isi i ON i.book_id = b.id\nCROSS JOIN LATERAL (SELECT regexp_replace(COALESCE(NULLIF(btrim(b.thumbnail_image), ''), btrim(b.cover_image), ''),\n                                          '^.*[/\\\\]', '') AS nama) f\nWHERE b.status = 'READY'\n)\nSELECT (SELECT json_build_object::text FROM d) AS isi,\n       COALESCE((SELECT json_agg(DISTINCT x->>'sampul_file') FROM d, json_array_elements(d.json_build_object->'buku') x\n                 WHERE COALESCE(x->>'sampul_file', '') <> ''), '[]'::json) AS sampul",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        1328,
+        784
+      ],
+      "id": "e8c6f75f-6b69-4df2-aed6-85fe8f3e49c4",
+      "name": "Ambil Daftar Buku",
+      "credentials": {
+        "postgres": {
+          "id": "qL3ueQd6KhZteR2l",
+          "name": "Postgres account"
+        }
+      },
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "topic": "robobook/buku",
+        "sendInputData": false,
+        "message": "={{ $json.isi }}",
+        "options": {
+          "qos": 1,
+          "retain": true
+        }
+      },
+      "type": "n8n-nodes-base.mqtt",
+      "typeVersion": 1,
+      "position": [
+        1552,
+        784
+      ],
+      "id": "578dbe22-efa9-4107-93c0-a29606b9fdad",
+      "name": "Kirim Daftar ke Robot",
+      "credentials": {
+        "mqtt": {
+          "id": "v8PQ1D0D6rnYh1JJ",
+          "name": "MQTT account"
+        }
+      },
+      "notes": "Retained: Jetson yang baru nyala langsung dapat daftar terakhir. Sama dengan kirim_buku.bat langkah 2."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Satu item per file sampul (thumbnails/<id>.jpg dari web pustakawan).\nconst daftar = $('Ambil Daftar Buku').first().json.sampul || [];\nreturn (Array.isArray(daftar) ? daftar : JSON.parse(daftar))\n  .filter(f => /^[A-Za-z0-9._-]+$/.test(f))\n  .map(file => ({ json: { file } }));"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1776,
+        784
+      ],
+      "id": "99d347f5-c08f-4e25-abba-ca825e46c5eb",
+      "name": "Pecah Sampul"
+    },
+    {
+      "parameters": {
+        "url": "=http://host.docker.internal:8000/uploads/thumbnails/{{ $json.file }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file"
+            }
+          },
+          "timeout": 20000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        2000,
+        784
+      ],
+      "id": "61b58221-f8e3-43a7-8e03-3f7fbbea4cff",
+      "name": "Ambil Sampul",
+      "onError": "continueRegularOutput",
+      "notes": "Sampul diambil dari backend web pustakawan (port 8000). Kalau satu sampul gagal, yang lain tetap dikirim."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Node MQTT n8n hanya bisa kirim teks, jadi gambar dikirim sebagai base64 (Jetson membukanya lagi).\nconst hasil = [];\nconst items = $input.all();\nfor (let i = 0; i < items.length; i++) {\n  const file = $('Pecah Sampul').all()[i]?.json.file;\n  if (!file || !items[i].binary || !items[i].binary.data) continue;\n  const buf = await this.helpers.getBinaryDataBuffer(i, 'data');\n  const jpg = buf[0] === 0xff && buf[1] === 0xd8, png = buf[0] === 0x89 && buf[1] === 0x50;\n  if (!jpg && !png) continue;\n  hasil.push({ json: { topik: `robobook/sampul/${file}`, b64: buf.toString('base64') } });\n}\nreturn hasil;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2224,
+        784
+      ],
+      "id": "6a290c90-29e4-40c9-8c70-410ee9c4e3c5",
+      "name": "Sampul ke Base64"
+    },
+    {
+      "parameters": {
+        "topic": "={{ $json.topik }}",
+        "sendInputData": false,
+        "message": "={{ $json.b64 }}",
+        "options": {
+          "qos": 1,
+          "retain": true
+        }
+      },
+      "type": "n8n-nodes-base.mqtt",
+      "typeVersion": 1,
+      "position": [
+        2448,
+        784
+      ],
+      "id": "c26540e8-f0c5-44fd-b0e6-79a07b8eaf43",
+      "name": "Kirim Sampul",
+      "credentials": {
+        "mqtt": {
+          "id": "v8PQ1D0D6rnYh1JJ",
+          "name": "MQTT account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "=INSERT INTO buku_kirim (id, sidik, dikirim_at)\nVALUES (1, '{{ $('Cek Daftar Berubah').first().json.sidik }}', now())\nON CONFLICT (id) DO UPDATE SET sidik = EXCLUDED.sidik, dikirim_at = now()\nRETURNING sidik, dikirim_at",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        2672,
+        864
+      ],
+      "id": "52a4eb37-dba9-4a98-8a13-8c237e7123f4",
+      "name": "Simpan Sidik",
+      "credentials": {
+        "postgres": {
+          "id": "qL3ueQd6KhZteR2l",
+          "name": "Postgres account"
+        }
+      },
+      "executeOnce": true,
+      "notes": "Dicatat setelah semua terkirim. Kalau pengiriman gagal di tengah, putaran berikutnya mengirim ulang."
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1328,
+        976
+      ],
+      "id": "80488e77-6d9b-4d85-9e88-1b0f862beec4",
+      "name": "Daftar Sudah Terbaru"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT b.id,\n       COALESCE(b.title_id, b.title_en) AS judul,\n       b.status AS status_web,\n       CASE WHEN v.book_id IS NOT NULL AND v.buku_updated_at IS NOT DISTINCT FROM b.updated_at::text THEN 'selesai'\n            WHEN v.book_id IS NOT NULL THEN 'berubah, akan diulang'\n            WHEN b.status <> 'READY' THEN 'menunggu OCR web'\n            WHEN a.status = 'processing' AND a.started_at > now() - interval '10 minutes' THEN 'sedang diproses'\n            WHEN a.status = 'processing' THEN 'terhenti, akan dicoba lagi'\n            WHEN a.status = 'failed' THEN 'gagal, akan dicoba lagi'\n            ELSE 'menunggu' END AS status,\n       v.page_count AS halaman,\n       v.chunks AS potongan,\n       v.vectorized_at,\n       a.attempts AS percobaan,\n       a.last_error\nFROM books b\nLEFT JOIN buku_vektor_log v ON v.book_id = b.id\nLEFT JOIN buku_vektor_coba a ON a.book_id = b.id\nORDER BY b.id",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        -1072,
+        1296
+      ],
+      "id": "1916e7b8-b366-48de-b2b2-0527269584a9",
+      "name": "Cek Status Buku",
+      "credentials": {
+        "postgres": {
+          "id": "qL3ueQd6KhZteR2l",
+          "name": "Postgres account"
+        }
+      },
+      "notes": "Tidak tersambung ke mana pun. Klik Execute step untuk melihat status vektor semua buku."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "DELETE FROM buku_vektor_coba RETURNING book_id",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        -1072,
+        1488
+      ],
+      "id": "dfe5ca41-fece-48ac-a0ae-0190fbfa6988",
+      "name": "Ulangi Buku Gagal",
+      "credentials": {
+        "postgres": {
+          "id": "qL3ueQd6KhZteR2l",
+          "name": "Postgres account"
+        }
+      },
+      "notes": "Tidak tersambung. Klik Execute step kalau antrean macet: hanya menghapus catatan percobaan, buku yang sudah selesai aman."
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Buku Siap dari Web": {
+      "main": [
+        [
+          {
+            "node": "Siapkan Tabel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "When clicking ‘Execute workflow’": {
+      "main": [
+        [
+          {
+            "node": "Siapkan Tabel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cek Tiap 2 Menit": {
+      "main": [
+        [
+          {
+            "node": "Siapkan Tabel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Siapkan Tabel": {
+      "main": [
+        [
+          {
+            "node": "Ambil Buku Berikutnya",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ambil Buku Berikutnya": {
+      "main": [
+        [
+          {
+            "node": "Ada Buku?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ada Buku?": {
+      "main": [
+        [
+          {
+            "node": "Siapkan Buku",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Cek Daftar Berubah",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Siapkan Buku": {
+      "main": [
+        [
+          {
+            "node": "Ambil Teks Halaman",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ambil Teks Halaman": {
+      "main": [
+        [
+          {
+            "node": "Pecah per Halaman",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Catat Gagal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pecah per Halaman": {
+      "main": [
+        [
+          {
+            "node": "Postgres PGVector Store",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Catat Gagal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres PGVector Store": {
+      "main": [
+        [
+          {
+            "node": "Catat Selesai",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Catat Gagal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Embeddings Ollama": {
+      "ai_embedding": [
+        [
+          {
+            "node": "Postgres PGVector Store",
+            "type": "ai_embedding",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Default Data Loader": {
+      "ai_document": [
+        [
+          {
+            "node": "Postgres PGVector Store",
+            "type": "ai_document",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Recursive Character Text Splitter": {
+      "ai_textSplitter": [
+        [
+          {
+            "node": "Default Data Loader",
+            "type": "ai_textSplitter",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Catat Selesai": {
+      "main": [
+        [
+          {
+            "node": "Cek Daftar Berubah",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cek Daftar Berubah": {
+      "main": [
+        [
+          {
+            "node": "Perlu Dikirim?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Perlu Dikirim?": {
+      "main": [
+        [
+          {
+            "node": "Ambil Daftar Buku",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Daftar Sudah Terbaru",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ambil Daftar Buku": {
+      "main": [
+        [
+          {
+            "node": "Kirim Daftar ke Robot",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Kirim Daftar ke Robot": {
+      "main": [
+        [
+          {
+            "node": "Pecah Sampul",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pecah Sampul": {
+      "main": [
+        [
+          {
+            "node": "Ambil Sampul",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ambil Sampul": {
+      "main": [
+        [
+          {
+            "node": "Sampul ke Base64",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sampul ke Base64": {
+      "main": [
+        [
+          {
+            "node": "Kirim Sampul",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Kirim Sampul": {
+      "main": [
+        [
+          {
+            "node": "Simpan Sidik",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}

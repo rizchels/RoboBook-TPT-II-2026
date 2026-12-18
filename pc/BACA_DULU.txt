@@ -1,0 +1,26 @@
+RoboBook Kelompok 114 - server percakapan "Vision" (xiaozhi) di PC
+===================================================================
+Taruh folder ini di  D:\TPT_114\xiaozhi\
+
+Isi:
+  docker-compose.yml        menyalakan 2 program: Whisper lokal (GPU) + server xiaozhi
+  whisper\                  Whisper lokal: suara anak diubah jadi teks di GPU PC ini (tidak keluar ke internet)
+  tts_baca\                 suara membacakan buku (Edge TTS -> WAV) untuk Jetson, port 8881
+  data\.config.yaml         SETELAN: isi api_key Gemini di sini (cari ISI_API_KEY_GEMINI)
+  data\robobook-prompt.txt  aturan cara Vision menjawab (bahasa, emoji untuk wajah, kalimat pendek)
+  uji\uji_vision.html       halaman uji di Chrome: bicara lewat mic PC tanpa Jetson
+
+Perintah (PowerShell, dari folder D:\TPT_114\xiaozhi):
+  nyalakan / perbarui :  docker compose up -d --build
+  lihat log Whisper   :  docker logs -f robobook-whisper
+  lihat log xiaozhi   :  docker logs -f xiaozhi-esp32-server
+  setelah ubah setelan:  docker restart xiaozhi-esp32-server
+  matikan             :  docker compose down
+
+Alamat:
+  websocket perangkat : ws://192.168.50.1:8100/xiaozhi/v1/   (Jetson nanti tersambung ke sini)
+  cek Whisper         : http://localhost:9000/health
+  cek suara baca buku : http://localhost:8881/health
+
+Yang keluar ke internet hanya TEKS: pertanyaan ke Gemini (Google) dan jawaban ke Edge TTS (Microsoft).
+Rekaman suara anak hanya diproses di PC ini.

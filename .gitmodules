@@ -1,0 +1,15 @@
+[submodule "Reference/faster-whisper"]
+	path = Reference/faster-whisper
+	url = https://github.com/SYSTRAN/faster-whisper.git
+[submodule "Reference/edge-tts"]
+	path = Reference/edge-tts
+	url = https://github.com/rany2/edge-tts.git
+[submodule "Reference/xiaozhi-esp32-server"]
+	path = Reference/xiaozhi-esp32-server
+	url = https://github.com/xinnan-tech/xiaozhi-esp32-server.git
+[submodule "Reference/EasyOCR"]
+	path = Reference/EasyOCR
+	url = https://github.com/JaidedAI/EasyOCR.git
+[submodule "Reference/tesseract"]
+	path = Reference/tesseract
+	url = https://github.com/tesseract-ocr/tesseract.git

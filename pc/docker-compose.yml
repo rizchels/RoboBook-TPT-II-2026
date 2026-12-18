@@ -1,0 +1,69 @@
+# RoboBook Kelompok 114 - server percakapan (xiaozhi) + Whisper lokal
+# Jalankan dari folder ini:   docker compose up -d --build
+# Hapus semua (setelah selesai): docker compose down --rmi all   lalu hapus folder ini
+# Lihat log:                  docker logs -f xiaozhi-esp32-server     /   docker logs -f robobook-whisper
+services:
+  whisper:
+    build: ./whisper
+    container_name: robobook-whisper
+    restart: always
+    environment:
+      - WHISPER_MODEL=large-v3-turbo      # kalau VRAM penuh / lambat: medium atau small
+      - WHISPER_DEVICE=cuda               # kalau GPU tidak terbaca di Docker: cpu (lebih lambat)
+      - WHISPER_LANG=id
+    ports:
+      - "9000:9000"                       # untuk dites dari PC: http://localhost:9000/health
+    volumes:
+      - ./models/whisper:/models          # model Whisper (sekitar 1,6 GB) disimpan di folder ini
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: robobook-ollama
+    restart: always
+    environment:
+      - OLLAMA_KEEP_ALIVE=-1              # model tetap di GPU, tidak dimuat ulang (muat ulang = jeda 30+ dtk)
+    volumes:
+      - ./ollama:/root/.ollama            # model AI lokal disimpan di folder ini juga
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  tts-baca:
+    build: ./tts_baca
+    container_name: robobook-tts-baca
+    restart: always
+    environment:
+      - TTS_SUARA=id-ID-GadisNeural       # sama dengan suara ngobrol (xiaozhi)
+      - TTS_KECEPATAN=-5%                 # sedikit pelan untuk membacakan buku
+    ports:
+      - "8881:8881"                       # Jetson: --tts http://192.168.50.1:8881/tts (pengganti VoxCPM :8880)
+    volumes:
+      - ./data/.config.yaml:/cfg/config.yaml:ro   # pendongeng memakai LLM + API key yang sama dengan xiaozhi
+
+  xiaozhi-esp32-server:
+    image: ghcr.io/xinnan-tech/xiaozhi-esp32-server:server_latest
+    container_name: xiaozhi-esp32-server
+    restart: always
+    depends_on:
+      - whisper
+      - ollama
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      - TZ=Asia/Jakarta
+    ports:
+      - "8100:8000"                       # websocket untuk Jetson / halaman uji (port 8000 di PC sudah dipakai aplikasi lain)
+      - "8003:8003"                       # OTA (alamat websocket diberikan dari sini)
+    volumes:
+      - ./data:/opt/xiaozhi-esp32-server/data   # setelan kita: data/.config.yaml dan data/robobook-prompt.txt

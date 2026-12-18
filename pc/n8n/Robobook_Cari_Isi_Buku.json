@@ -1,0 +1,195 @@
+{
+  "name": "Robobook Cari Isi Buku",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "cari-isi-buku",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "id": "a528ed4b-dac3-4cfe-870a-0091b0b8b250",
+      "name": "Pertanyaan dari Robot",
+      "webhookId": "37014cf6-108b-42a3-bb5c-460d26110e7b",
+      "notes": "Dipanggil Jetson (alat isi_buku) dengan {\"pertanyaan\": \"...\", \"buku_id\": 3, \"k\": 4}."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Cek isi kiriman (datang dari jaringan, jadi dibatasi) + alamat Ollama.\nconst OLLAMA_URL = 'http://robobook-ollama:11434';\nconst b = $input.first().json.body || {};\nconst pertanyaan = String(b.pertanyaan || '').trim().slice(0, 500);\nif (!pertanyaan) throw new Error('pertanyaan kosong');\nconst id = Number(b.buku_id);\nconst k = Math.min(Math.max(parseInt(b.k, 10) || 4, 1), 8);\nreturn [{ json: {\n  ollama: OLLAMA_URL,\n  buku_id: Number.isInteger(id) && id > 0 ? id : null,\n  k,\n  // Qwen3-Embedding: pertanyaan diberi instruksi, potongan buku (saat disimpan) tidak.\n  input: 'Instruct: Diberi pertanyaan anak tentang sebuah buku cerita, ambil bagian buku yang menjawabnya\\nQuery: ' + pertanyaan,\n} }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        300
+      ],
+      "id": "8664b6cd-a394-4b70-bbbd-ce7e28b8ace4",
+      "name": "Siapkan Pertanyaan",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.ollama }}/api/embed",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'qwen3-embedding-cpu', input: $json.input }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        448,
+        300
+      ],
+      "id": "8d679d8f-ddb4-44b1-8cb3-335d3779e6f2",
+      "name": "Embed Pertanyaan",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "=WITH q AS (SELECT '{{ JSON.stringify($json.embeddings[0].map(Number)) }}'::vector AS e)\nSELECT (v.metadata->>'book_id')::int AS buku_id,\n       v.metadata->>'title' AS judul,\n       (v.metadata->>'page')::int AS halaman,\n       v.text AS teks,\n       round((1 - (v.embedding <=> q.e))::numeric, 3) AS skor\nFROM buku_vektor v\nCROSS JOIN q\nJOIN books b ON b.id::text = v.metadata->>'book_id' AND b.status = 'READY'\nWHERE {{ $('Siapkan Pertanyaan').first().json.buku_id ? \"v.metadata->>'book_id' = '\" + Number($('Siapkan Pertanyaan').first().json.buku_id) + \"'\" : 'true' }}\nORDER BY v.embedding <=> q.e\nLIMIT {{ Number($('Siapkan Pertanyaan').first().json.k) }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        672,
+        300
+      ],
+      "id": "5779c91f-86e7-411d-94f6-663e983d8984",
+      "name": "Cari Potongan",
+      "credentials": {
+        "postgres": {
+          "id": "qL3ueQd6KhZteR2l",
+          "name": "Postgres account"
+        }
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ potongan: $input.all().filter(i => i.json.teks).map(i => i.json) }) }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        896,
+        220
+      ],
+      "id": "0d362d7a-d318-415b-91d5-949240255031",
+      "name": "Balas Potongan"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ potongan: [], error: String(($json.error && ($json.error.message || $json.error)) || 'gagal') }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        896,
+        420
+      ],
+      "id": "099f50fe-6ab3-49a8-9d36-a83c56d67a5c",
+      "name": "Balas Gagal",
+      "notes": "Jetson melihat potongan kosong lalu memakai cara lama (cocok kata)."
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Pertanyaan dari Robot": {
+      "main": [
+        [
+          {
+            "node": "Siapkan Pertanyaan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Siapkan Pertanyaan": {
+      "main": [
+        [
+          {
+            "node": "Embed Pertanyaan",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Balas Gagal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Embed Pertanyaan": {
+      "main": [
+        [
+          {
+            "node": "Cari Potongan",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Balas Gagal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cari Potongan": {
+      "main": [
+        [
+          {
+            "node": "Balas Potongan",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Balas Gagal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}

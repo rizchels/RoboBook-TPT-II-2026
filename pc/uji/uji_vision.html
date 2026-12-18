@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Uji Vision</title>
+<!--
+  Halaman uji server xiaozhi RoboBook (Kelompok 114), tanpa Jetson.
+  Buka di Google Chrome / Edge di PC (klik dua kali file ini).
+  Mic laptop/PC -> server xiaozhi (Whisper lokal) -> Gemini -> Edge TTS -> diputar di sini.
+  Memakai WebCodecs (Opus) bawaan Chrome, jadi tidak perlu pustaka tambahan.
+-->
+<style>
+  :root { --bg:#f6f7fb; --kartu:#fff; --teks:#1d2433; --redup:#6b7385; --biru:#2f6fed; --hijau:#1f9d55; --merah:#d64545; --garis:#e3e6ee; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--teks); }
+  main { max-width: 720px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 22px; margin: 8px 0 4px; }
+  p.ket { color: var(--redup); margin: 0 0 16px; }
+  .kartu { background: var(--kartu); border: 1px solid var(--garis); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+  .baris { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  input[type=text] { flex:1; min-width: 200px; padding: 10px; border:1px solid var(--garis); border-radius:8px; font-size:15px; }
+  button { padding: 10px 16px; border:0; border-radius: 8px; background: var(--biru); color:#fff; font-size:15px; cursor:pointer; }
+  button:disabled { background:#aab3c5; cursor:not-allowed; }
+  #bicara { width:100%; padding: 22px; font-size: 18px; background: var(--hijau); user-select:none; touch-action:none; }
+  #bicara.aktif { background: var(--merah); }
+  #status { font-weight: 600; }
+  #wajah { font-size: 44px; text-align:center; min-height: 54px; }
+  #obrolan { max-height: 340px; overflow:auto; font-size: 15px; }
+  .k { margin: 6px 0; } .k b { display:inline-block; min-width: 64px; }
+  .anak b { color: var(--biru); } .robot b { color: var(--hijau); } .info { color: var(--redup); font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Uji Vision</h1>
+  <p class="ket">Tes server percakapan di PC tanpa Jetson. Pakai Google Chrome atau Edge.</p>
+
+  <div class="kartu">
+    <div class="baris">
+      <input type="text" id="alamat" value="ws://localhost:8100/xiaozhi/v1/">
+      <button id="sambung">Sambungkan</button>
+    </div>
+    <p class="info">Status: <span id="status">belum tersambung</span></p>
+  </div>
+
+  <div class="kartu">
+    <div id="wajah">🙂</div>
+    <button id="bicara" disabled>Tahan tombol ini sambil bicara</button>
+    <div class="baris" style="margin-top:10px">
+      <input type="text" id="ketik" placeholder="atau ketik pertanyaan lalu Enter">
+      <button id="kirim" disabled>Kirim</button>
+    </div>
+  </div>
+
+  <div class="kartu"><div id="obrolan"></div></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let ws = null, enc = null, dec = null, ctxMik = null, ctxPutar = null, sumber = null, proses = null;
+let merekam = false, sisa = new Float32Array(0), tsEnc = 0, tsDec = 0, waktuPutar = 0;
+let rateKeluar = 24000, tLepas = 0, sudahUkur = true;
+const FRAME = 960;   // 60 ms pada 16 kHz
+
+function catat(kelas, siapa, teks) {
+  const d = document.createElement('div'); d.className = 'k ' + kelas;
+  d.innerHTML = siapa ? '<b></b> <span></span>' : '<span></span>';
+  if (siapa) d.querySelector('b').textContent = siapa;
+  d.querySelector('span').textContent = teks;
+  $('obrolan').appendChild(d); $('obrolan').scrollTop = 1e9;
+}
+function status(t) { $('status').textContent = t; }
+
+function siapkanPemutar() {
+  ctxPutar = ctxPutar || new AudioContext();
+  dec = new AudioDecoder({
+    output: data => {
+      const n = data.numberOfFrames, buf = ctxPutar.createBuffer(1, n, data.sampleRate);
+      const f = new Float32Array(n);
+      data.copyTo(f, { planeIndex: 0, format: 'f32-planar' });
+      buf.copyToChannel(f, 0); data.close();
+      const s = ctxPutar.createBufferSource(); s.buffer = buf; s.connect(ctxPutar.destination);
+      waktuPutar = Math.max(waktuPutar, ctxPutar.currentTime + 0.05);
+      s.start(waktuPutar); waktuPutar += buf.duration;
+    },
+    error: e => catat('info', '', 'Gagal memutar suara: ' + e.message)
+  });
+  dec.configure({ codec: 'opus', sampleRate: rateKeluar, numberOfChannels: 1 });
+}
+
+function kirimOpus(pcm) {   // pcm: Float32Array 960 sampel
+  const data = new AudioData({ format: 'f32-planar', sampleRate: 16000, numberOfFrames: FRAME,
+                               numberOfChannels: 1, timestamp: tsEnc, data: pcm });
+  tsEnc += 60000; enc.encode(data); data.close();
+}
+
+async function siapkanMik() {
+  enc = new AudioEncoder({
+    output: chunk => {
+      const b = new Uint8Array(chunk.byteLength); chunk.copyTo(b);
+      if (ws && ws.readyState === 1) ws.send(b);
+    },
+    error: e => catat('info', '', 'Gagal merekam: ' + e.message)
+  });
+  enc.configure({ codec: 'opus', sampleRate: 16000, numberOfChannels: 1, bitrate: 24000,
+                  opus: { frameDuration: 60000, application: 'voip' } });
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+  ctxMik = new AudioContext({ sampleRate: 16000 });
+  sumber = ctxMik.createMediaStreamSource(stream);
+  proses = ctxMik.createScriptProcessor(1024, 1, 1);
+  proses.onaudioprocess = e => {
+    if (!merekam) return;
+    const masuk = e.inputBuffer.getChannelData(0);
+    const gabung = new Float32Array(sisa.length + masuk.length); gabung.set(sisa); gabung.set(masuk, sisa.length);
+    let i = 0;
+    for (; i + FRAME <= gabung.length; i += FRAME) kirimOpus(gabung.slice(i, i + FRAME));
+    sisa = gabung.slice(i);
+  };
+  sumber.connect(proses); proses.connect(ctxMik.destination);
+}
+
+function jawabMcp(p) {   // halaman uji tidak punya alat, jawab seadanya supaya server tidak menunggu
+  if (p.method === 'initialize')
+    return { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'uji-vision', version: '1' } };
+  if (p.method === 'tools/list') return { tools: [] };
+  return {};
+}
+
+function terima(ev) {
+  if (typeof ev.data !== 'string') {
+    if (!sudahUkur) { sudahUkur = true; catat('info', '', `Jeda sampai suara pertama: ${((performance.now() - tLepas) / 1000).toFixed(1)} detik`); }
+    dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: tsDec, data: new Uint8Array(ev.data) }));
+    tsDec += 60000; return;
+  }
+  const j = JSON.parse(ev.data);
+  if (j.type === 'hello') {
+    rateKeluar = (j.audio_params && j.audio_params.sample_rate) || 24000;
+    siapkanPemutar();
+    // Server mengabaikan 2 detik pertama suara setelah tersambung: kirim hening dulu
+    status('menyiapkan…'); merekam = false;
+    if (!enc) {   // tanpa mic: tetap siapkan encoder untuk kirim hening pembuka
+      enc = new AudioEncoder({ output: c => { const b = new Uint8Array(c.byteLength); c.copyTo(b); if (ws && ws.readyState === 1) ws.send(b); }, error: () => {} });
+      enc.configure({ codec: 'opus', sampleRate: 16000, numberOfChannels: 1, bitrate: 24000, opus: { frameDuration: 60000, application: 'voip' } });
+    }
+    for (let k = 0; k < 40; k++) kirimOpus(new Float32Array(FRAME));
+    setTimeout(() => { status('tersambung'); $('bicara').disabled = !window.adaMik; $('kirim').disabled = false; }, 2600);
+  } else if (j.type === 'stt') catat('anak', 'Kamu:', j.text);
+  else if (j.type === 'llm' && j.emotion) $('wajah').textContent = j.text || '🙂';
+  else if (j.type === 'tts' && j.state === 'sentence_start') catat('robot', 'Vision:', j.text);
+  else if (j.type === 'tts' && j.state === 'stop') $('wajah').textContent = '🙂';
+  else if (j.type === 'mcp' && j.payload && j.payload.id !== undefined)
+    ws.send(JSON.stringify({ type: 'mcp', payload: { jsonrpc: '2.0', id: j.payload.id, result: jawabMcp(j.payload) } }));
+}
+
+$('sambung').onclick = async () => {
+  if (!('AudioEncoder' in window)) { alert('Browser ini belum mendukung WebCodecs. Pakai Google Chrome atau Edge terbaru.'); return; }
+  let adaMik = true;
+  try { await siapkanMik(); } catch (e) { adaMik = false; catat('info', '', 'Mic tidak ada / tidak diizinkan: pakai kotak ketik saja.'); }
+  window.adaMik = adaMik;
+  const url = new URL($('alamat').value.trim());
+  url.searchParams.set('device-id', 'uji-browser'); url.searchParams.set('client-id', 'uji-vision');
+  ws = new WebSocket(url.toString()); ws.binaryType = 'arraybuffer';
+  status('menyambung…');
+  ws.onopen = () => ws.send(JSON.stringify({ type: 'hello', version: 1, transport: 'websocket', features: { mcp: true },
+    audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } }));
+  ws.onmessage = terima;
+  ws.onclose = () => { status('terputus (klik Sambungkan lagi)'); $('bicara').disabled = true; $('kirim').disabled = true; };
+  ws.onerror = () => status('gagal tersambung: cek alamat dan pastikan server xiaozhi jalan');
+};
+
+function mulaiBicara(e) {
+  e.preventDefault(); if ($('bicara').disabled || merekam) return;
+  ctxPutar && ctxPutar.resume(); ctxMik && ctxMik.resume();
+  ws.send(JSON.stringify({ type: 'listen', state: 'start', mode: 'manual' }));
+  sisa = new Float32Array(0); merekam = true;
+  $('bicara').classList.add('aktif'); $('bicara').textContent = 'Mendengarkan… lepas kalau sudah selesai';
+}
+async function selesaiBicara(e) {
+  e.preventDefault(); if (!merekam) return;
+  merekam = false; $('bicara').classList.remove('aktif'); $('bicara').textContent = 'Tahan tombol ini sambil bicara';
+  await enc.flush();
+  setTimeout(() => { ws.send(JSON.stringify({ type: 'listen', state: 'stop' })); tLepas = performance.now(); sudahUkur = false; }, 150);
+}
+$('bicara').addEventListener('pointerdown', mulaiBicara);
+$('bicara').addEventListener('pointerup', selesaiBicara);
+$('bicara').addEventListener('pointerleave', selesaiBicara);
+
+function kirimTeks() {
+  const t = $('ketik').value.trim(); if (!t || !ws) return;
+  ctxPutar && ctxPutar.resume();
+  ws.send(JSON.stringify({ type: 'listen', state: 'detect', text: t }));
+  $('ketik').value = ''; tLepas = performance.now(); sudahUkur = false;
+}
+$('kirim').onclick = kirimTeks;
+$('ketik').addEventListener('keydown', e => { if (e.key === 'Enter') kirimTeks(); });
+</script>
+</body>
+</html>
