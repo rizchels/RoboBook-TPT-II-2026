@@ -33,7 +33,7 @@ Menu sentuh      : robobook_main.py + web/menu.html (kiosk di Jetson)
 | [`dokumentasi/`](dokumentasi) | Dokumentasi Teknis + As Built Drawing (PDF dan DOCX), semua gambar dokumentasi, Form Pengujian Lapangan, foto robot dan simulasi tampilan |
 | [`Reference/`](Reference) | Daftar pustaka: repository open source yang dipakai (sebagai git submodule) dan tautan model AI |
 
-## Cara menjalankan (ringkas)
+## Cara menjalankan
 
 **PC** (dari folder `pc/`):
 
